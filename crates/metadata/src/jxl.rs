@@ -12,7 +12,7 @@ use crate::cr3::{MAX_BOXES, be32, boxes};
 /// The signature box every JPEG XL container starts with.
 const SIGNATURE: &[u8; 12] = b"\0\0\0\x0cJXL \r\n\x87\n";
 
-/// A decompressed `brob` payload larger than this is left out, as too large for metadata.
+/// Most bytes all decompressed `brob` metadata payloads of one file may expand to together.
 const MAX_BROB: usize = 32 << 20;
 
 /// Whether `bytes` are a JPEG XL container (a bare codestream is not: it carries no metadata).
@@ -23,6 +23,10 @@ pub fn is_jxl_container(bytes: &[u8]) -> bool {
 /// The Exif and XMP blocks of a JPEG XL container: the first `Exif` and the first `xml ` box,
 /// plain or inside `brob`. Anything malformed is left out rather than reported.
 pub fn metadata(bytes: &[u8]) -> Embedded {
+    metadata_capped(bytes, MAX_BROB)
+}
+
+fn metadata_capped(bytes: &[u8], mut brob_budget: usize) -> Embedded {
     let mut out = Embedded::default();
     if !is_jxl_container(bytes) {
         return out;
@@ -39,7 +43,7 @@ pub fn metadata(bytes: &[u8]) -> Embedded {
                 let mut k = [0u8; 4];
                 k.copy_from_slice(kind);
                 if (&k == b"Exif" && out.exif.is_none()) || (&k == b"xml " && out.xmp.is_none()) {
-                    let Some(data) = unbrotli(stream) else { continue };
+                    let Some(data) = unbrotli(stream, &mut brob_budget) else { continue };
                     (k, std::borrow::Cow::Owned(data))
                 } else {
                     continue;
@@ -63,13 +67,33 @@ pub(crate) fn exif_tiff(payload: &[u8]) -> Option<&[u8]> {
     payload.get(skip..).filter(|b| !b.is_empty())
 }
 
-/// Decompress a `brob` stream, giving up on a malformed stream or one past [`MAX_BROB`].
-fn unbrotli(stream: &[u8]) -> Option<Vec<u8>> {
+/// Whether the Brotli stream header asks for a window of at most 16 MiB. The decoder reserves its
+/// whole ring buffer up front, outside the output cap, so a large-window header (RFC 7932 §9.1
+/// and the large-window extension) could ask for a gigabyte from a few bytes.
+fn window_is_small(compressed: &[u8]) -> bool {
+    let Some(first) = compressed.first() else { return true };
+    let wide = first & 1 == 1;
+    let long_form = (first >> 1) & 7;
+    let short_form = (first >> 4) & 7;
+    !(wide && long_form == 0 && short_form == 1)
+}
+
+/// Decompress a `brob` stream within `budget`, charging bytes produced even on failure so many
+/// malformed or over-cap boxes cannot each inflate the whole limit.
+fn unbrotli(stream: &[u8], budget: &mut usize) -> Option<Vec<u8>> {
     use std::io::Read;
+    if *budget == 0 || !window_is_small(stream) {
+        return None;
+    }
     let mut out = Vec::new();
-    let limit = u64::try_from(MAX_BROB).ok()?.checked_add(1)?;
-    brotli_decompressor::Decompressor::new(stream, 4096).take(limit).read_to_end(&mut out).ok()?;
-    (out.len() <= MAX_BROB).then_some(out)
+    let limit = u64::try_from(*budget).ok()?.checked_add(1)?;
+    let read = brotli_decompressor::Decompressor::new(stream, 4096).take(limit).read_to_end(&mut out);
+    if read.is_err() || out.len() > *budget {
+        *budget = budget.saturating_sub(out.len());
+        return None;
+    }
+    *budget -= out.len();
+    Some(out)
 }
 
 #[cfg(test)]
@@ -194,5 +218,29 @@ mod tests {
         // a brob that inflates past the cap is left out
         let big = vec![0u8; MAX_BROB + 1];
         assert_eq!(embedded(&container(&[brob(b"xml ", &big)])), Embedded::default());
+    }
+
+    #[test]
+    fn large_window_brob_is_refused_before_decoding() {
+        assert!(!window_is_small(&[0x11, 0, 0, 0]));
+        assert!(window_is_small(&[]));
+        let f = container(&[bx(b"brob", b"Exif\x11\0\0\0"), bx(b"brob", b"xml \x11\0\0\0")]);
+        assert_eq!(metadata(&f), Embedded::default());
+    }
+
+    #[test]
+    fn brob_boxes_share_one_budget_and_charge_failed_inflations() {
+        let exif_raw = exif_box(&tiff("SONY"), 0);
+        let xml_raw = b"<xmp/>".to_vec();
+        // Combined size exceeds cap, first fits: only Exif is returned.
+        let both = container(&[brob(b"Exif", &exif_raw), brob(b"xml ", &xml_raw)]);
+        let got = metadata_capped(&both, exif_raw.len() + 1);
+        assert!(got.exif.is_some());
+        assert_eq!(got.xmp, None);
+
+        // Over-cap xml box drains the shared budget so the small Exif after it is also skipped.
+        let big_xml = vec![b'a'; 128];
+        let drained = container(&[brob(b"xml ", &big_xml), brob(b"Exif", &exif_raw)]);
+        assert_eq!(metadata_capped(&drained, 64), Embedded::default());
     }
 }

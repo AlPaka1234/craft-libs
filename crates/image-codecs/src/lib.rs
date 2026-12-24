@@ -34,6 +34,7 @@ pub mod jp2_probe;
 pub mod jpeg_inks;
 pub mod jpeg_probe;
 pub mod jpeg_sef;
+pub mod jxl_probe;
 mod lab;
 mod options;
 pub mod orientation;
@@ -325,11 +326,11 @@ pub fn decode_png_rows<E: From<CodecError>>(
 
 /// The upright pixel size [`decode`] would return, read from the file's header without decoding
 /// pixels, for PNG, JPEG, TIFF (the page [`decode`] opens), WebP, OpenEXR (flat), AVIF (with
-/// `avif-decode`) and the GIF/BMP/TGA/ICO/QOI/HDR family. It runs the same header reads and size
-/// checks as the decoder (default [`Limits`]) and swaps the size for an orientation of 5–8 (EXIF,
-/// the TIFF page's own tag, or AVIF's container `clap` and `irot`), so wherever [`decode`]
-/// succeeds the two agree. Other formats (and deep EXR) return [`CodecError::Unsupported`]:
-/// decode those to learn their size.
+/// `avif-decode`), JPEG XL (with `jxl`) and the GIF/BMP/TGA/ICO/QOI/HDR family. It runs the same
+/// header reads and size checks as the decoder (default [`Limits`]) and swaps the size for an
+/// orientation of 5–8 (EXIF, the TIFF page's own tag, JPEG XL's codestream orientation, or AVIF's
+/// container `clap` and `irot`), so wherever [`decode`] succeeds the two agree. Other formats
+/// (and deep EXR) return [`CodecError::Unsupported`]: decode those to learn their size.
 pub fn probe_size(bytes: &[u8]) -> Result<(u32, u32), CodecError> {
     let format = detect(bytes).ok_or(CodecError::UnknownFormat)?;
     if !caps(format).read {
@@ -342,6 +343,11 @@ pub fn probe_size(bytes: &[u8]) -> Result<(u32, u32), CodecError> {
         Format::Tiff => {
             let (w, h, o) = tiff::probe(bytes, l)?;
             return Ok(if (5..=8).contains(&o) { (h, w) } else { (w, h) });
+        }
+        Format::Jxl => {
+            let h = jxl_probe::header(bytes).ok_or_else(|| CodecError::malformed(format, "invalid JPEG XL header"))?;
+            l.check_size(h.width, h.height)?;
+            return Ok((h.width, h.height));
         }
         Format::WebP => gated!("webp", format, webp::probe(bytes, l))?,
         Format::OpenExr => gated!("exr", format, exr::probe(bytes, l).map(|(w, h)| (w, h, None)))?,

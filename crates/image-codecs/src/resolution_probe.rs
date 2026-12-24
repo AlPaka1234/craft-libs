@@ -11,6 +11,8 @@
 //! - WebP: the IFD0 resolution of the `EXIF` chunk.
 //! - BMP: the pixels-per-metre fields of a `BITMAPINFOHEADER` or later header.
 //! - Classic TIFF: the IFD0 resolution tags.
+//! - JPEG XL container: the `Exif`, `xml `, or `brob`-compressed boxes (XMP before EXIF,
+//!   un-rotated; bare codestreams return `None`).
 //!
 //! EXIF and TIFF resolution tags are read by [`crate::resolution::exif_resolution`]. Every scan
 //! is bounded by the input length and a chunk count, and anything malformed, absent,
@@ -41,6 +43,8 @@ pub fn file_resolution(bytes: &[u8]) -> Option<(f32, f32)> {
         bmp(bytes)
     } else if is_classic_tiff(bytes) {
         exif_resolution(bytes)
+    } else if craft_metadata::jxl::is_jxl_container(bytes) {
+        jxl_container(bytes)
     } else {
         None
     };
@@ -147,6 +151,13 @@ fn bmp(bytes: &[u8]) -> Option<(f32, f32)> {
         return None;
     }
     Some((png::dpi_of_ppm(x.unsigned_abs()), png::dpi_of_ppm(y.unsigned_abs())))
+}
+
+/// The resolution of a JPEG XL container's EXIF and XMP (`Exif`, `xml `, or `brob`-compressed)
+/// boxes, in the shared XMP-over-EXIF order.
+fn jxl_container(bytes: &[u8]) -> Option<(f32, f32)> {
+    let embedded = craft_metadata::jxl::metadata(bytes);
+    crate::resolution::resolution(embedded.exif.as_deref(), embedded.xmp.as_deref())
 }
 
 #[cfg(test)]

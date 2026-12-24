@@ -323,3 +323,77 @@ fn png_pixels_per_meter_preserves_raw_values_and_shared_chunk_limit() {
     past_limit.push(phys(1181, 1181, 1));
     assert_eq!(crate::png_probe::pixels_per_meter(&png(&past_limit)), None);
 }
+
+fn jxl_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut b = u32::try_from(8 + payload.len()).unwrap().to_be_bytes().to_vec();
+    b.extend_from_slice(kind);
+    b.extend_from_slice(payload);
+    b
+}
+
+fn jxl_container(boxes: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"\0\0\0\x0cJXL \r\n\x87\n".to_vec();
+    out.extend_from_slice(&jxl_box(b"ftyp", b"jxl \0\0\0\0jxl "));
+    for b in boxes {
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+/// Uncompressed Brotli stream (RFC 7932 ISUNCOMPRESSED meta-block), avoiding a dev-dependency.
+fn brotli_uncompressed(payload: &[u8]) -> Vec<u8> {
+    assert!(!payload.is_empty() && payload.len() <= (1 << 16));
+    let mlen = (payload.len() - 1) as u32;
+    let header = (mlen << 4) | (1 << 20);
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    out.extend_from_slice(&header.to_le_bytes()[..3]);
+    out.extend_from_slice(payload);
+    out.push(0x03);
+    out
+}
+
+fn jxl_exif_payload(tiff: &[u8], offset: u32) -> Vec<u8> {
+    let mut p = offset.to_be_bytes().to_vec();
+    p.extend(std::iter::repeat_n(0u8, offset as usize));
+    p.extend_from_slice(tiff);
+    p
+}
+
+#[test]
+fn jxl_container_exif_xmp_and_brob_resolution() {
+    let exif0 = jxl_exif_payload(&tiff(false, 300, 150, Some(2)), 0);
+    let exif6 = jxl_exif_payload(&tiff(false, 300, 150, Some(2)), 6);
+    assert_eq!(file_resolution(&jxl_container(&[jxl_box(b"Exif", &exif0)])), Some((300.0, 150.0)));
+    assert_eq!(file_resolution(&jxl_container(&[jxl_box(b"Exif", &exif6)])), Some((300.0, 150.0)));
+
+    let brob_exif = [b"Exif".as_slice(), &brotli_uncompressed(&exif0)].concat();
+    assert_eq!(file_resolution(&jxl_container(&[jxl_box(b"brob", &brob_exif)])), Some((300.0, 150.0)));
+
+    let xmp = concat!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">"#,
+        r#"<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/">"#,
+        r#"<tiff:XResolution>240/1</tiff:XResolution><tiff:YResolution>120/1</tiff:YResolution><tiff:ResolutionUnit>2</tiff:ResolutionUnit>"#,
+        r#"</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    );
+    assert_eq!(file_resolution(&jxl_container(&[jxl_box(b"Exif", &exif0), jxl_box(b"xml ", xmp.as_bytes())])), Some((240.0, 120.0)));
+
+    let brob_xmp = [b"xml ".as_slice(), &brotli_uncompressed(xmp.as_bytes())].concat();
+    let brob_both = jxl_container(&[jxl_box(b"Exif", &exif0), jxl_box(b"brob", &brob_xmp)]);
+    assert_eq!(file_resolution(&brob_both), Some((240.0, 120.0)));
+
+    // Large-window brob stream refused cleanly; bare codestream carries no metadata.
+    assert_eq!(file_resolution(&jxl_container(&[jxl_box(b"brob", b"Exif\x11\0\0\0")])), None);
+    assert_eq!(file_resolution(&[0xFF, 0x0A, 0, 0, 0, 0]), None);
+
+    // Truncation and byte-flip sweep over a JXL container with brob.
+    for cut in 0..=brob_both.len() {
+        let _ = file_resolution(&brob_both[..cut]);
+    }
+    for at in 0..brob_both.len() {
+        for v in [0u8, 0x7F, 0xFF] {
+            let mut c = brob_both.clone();
+            c[at] = v;
+            let _ = file_resolution(&c);
+        }
+    }
+}

@@ -13,6 +13,10 @@ pub fn probe_allocation_size(bytes: &[u8]) -> Result<(u32, u32), CodecError> {
         Format::Jpeg => jpeg_bounds(bytes)?,
         Format::Gif => gif_bounds(bytes)?,
         Format::WebP => webp_bounds(bytes)?,
+        Format::Jxl => {
+            let h = crate::jxl_probe::header(bytes).ok_or_else(|| malformed(Format::Jxl, "truncated or malformed JPEG XL header"))?;
+            (h.width, h.height)
+        }
         _ => {
             if let Some(info) = crate::inspect_raster(bytes)? {
                 (info.width, info.height)
@@ -364,5 +368,31 @@ mod stored_size_tests {
             assert!(matches!(tiff_stored_size(&bytes, &limits), Err(CodecError::LimitExceeded(_))));
         }
         assert!(tiff_stored_size(&bytes[..8], &crate::Limits::default()).is_err());
+    }
+
+    #[test]
+    fn jxl_allocation_size_reports_oversized_oriented_header_without_decoding() {
+        let mut bits = Vec::new();
+        let mut push = |mut v: u32, n: usize| {
+            for _ in 0..n {
+                bits.push((v & 1) as u8);
+                v >>= 1;
+            }
+        };
+        push(0, 1); // div8 = false
+        push(2, 2); // 18-bit height selector
+        push(40_000 - 1, 18); // raw_h = 40_000
+        push(0, 3); // ratio = 0
+        push(2, 2); // 18-bit width selector
+        push(50_000 - 1, 18); // raw_w = 50_000
+        push(0, 1); // all_default = false
+        push(1, 1); // extra_fields = true
+        push(6 - 1, 3); // orientation = 6 (transposes to 40_000 × 50_000)
+        let mut cs = vec![0xFF, 0x0A];
+        for chunk in bits.chunks(8) {
+            cs.push(chunk.iter().enumerate().fold(0u8, |acc, (i, &b)| acc | (b << i)));
+        }
+        // Exceeds Limits::default().max_pixels (1 << 30), yet returns oriented dimensions.
+        assert_eq!(probe_allocation_size(&cs).unwrap(), (40_000, 50_000));
     }
 }
